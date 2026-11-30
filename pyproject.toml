@@ -23,7 +23,7 @@ dependencies = [
     "boto3>=1.43.110",
     "aiofiles>=25.1.0",
     "aiosqlite>=0.22.1",
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
     "greenlet>=3.5.6",
     "flake8>=7.5.0",
     "requests>=2.34.2",
@@ -36,7 +36,7 @@ dev = [
     "pytest-asyncio>=1.4.1",
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
     "faker>=40.44.0",
 ]
 
