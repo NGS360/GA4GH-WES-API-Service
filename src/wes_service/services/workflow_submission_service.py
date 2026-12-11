@@ -217,7 +217,7 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
         Query NGS360 API to get the engine_id for a given workflow URL.
 
         Args:
-            workflow_url: The workflow URL in format NGS360WORKFLOWID[:ALIAS_OR_VERSION]
+            workflow_url: The workflow URL(NGS360 workflow version UUID)
             auth_token: Caller's bearer token, forwarded on the NGS360 lookup.
 
         Returns:
@@ -232,8 +232,7 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
 
         logger.info(
             f"Successfully retrieved workflow_engine_id "
-            f"'{workflow_engine_id}' (resolved version '{resolved_version}') "
-            f"for workflow {workflow_url}"
+            f"'{workflow_engine_id}' for workflow {workflow_url}"
         )
         return workflow_engine_id
 
@@ -348,49 +347,3 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
                 f"NGS360 API did not return external_engine_workflow_id in response {response.json()}"
             )
         return workflow_engine_id
-
-    def _find_version_by_alias(
-        self,
-        aliases: list[dict],
-        versions: list[dict],
-        alias_name: str,
-    ) -> dict | None:
-        """
-        Find version matching the given alias.
-
-        Args:
-            aliases: List of alias entries from workflow data
-            versions: List of version entries from workflow data
-            alias_name: The alias name to search for
-
-        Returns:
-            Matching version dict, or None if not found
-        """
-        if not aliases:
-            return None
-        for alias_entry in aliases:
-            if alias_entry["alias"] == alias_name:
-                alias_version = alias_entry["version"]
-                matching = [v for v in versions if v["version"] == alias_version]
-                return matching[0] if matching else None
-        return None
-
-    def _find_version_by_number(
-        self,
-        versions: list[dict],
-        version_str: str,
-    ) -> dict | None:
-        """
-        Find version by direct version number string.
-
-        Args:
-            versions: List of version entries from workflow data
-            version_str: Version number as a string
-
-        Returns:
-            Matching version dict, or None if not found
-        """
-        for version_entry in versions:
-            if str(version_entry["version"]) == version_str:
-                return version_entry
-        return None
