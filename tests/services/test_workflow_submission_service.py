@@ -39,8 +39,12 @@ class TestWorkflowSubmissionService:
         mock_boto3_client.assert_called_once_with('lambda', region_name='us-west-2')
 
     @patch('src.wes_service.services.workflow_submission_service.get_settings')
-    async def test_get_engine_id_from_ngs360_latest_version(self, mock_get_settings):
-        """Test getting engine ID when no version specified."""
+    async def test_get_engine_id_from_ngs360(self, mock_get_settings):
+        """
+        A workflow_url is a workflow version UUID: one NGS360 lookup returns
+        the engine id, and workflow_id/version give the readable record of
+        which version ran.
+        """
         # Mock settings
         mock_settings = MagicMock()
         mock_settings.ngs360_api_url = "https://test-ngs360.example.com"
@@ -49,194 +53,44 @@ class TestWorkflowSubmissionService:
         with patch.dict('os.environ', {}):
             service = LambdaWorkflowSubmissionService()
 
-        # Mock httpx response
+        # Mock httpx response (NGS360 WorkflowVersionPublic)
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
-            "aliases": [],
-            "versions": [
-                {
-                    "id": "version-1-id",
-                    "version": 1,
-                    "deployments": [
-                        {
-                            "id": "deployment-1-id",
-                            "engine": "AWSHealthOmics (us-east)",
-                            "external_id": "arn:aws:omics:us-east-1:123:workflow/456/version/v1",
-                            "created_at": "2026-01-01T10:00:00"
-                        }
-                    ]
-                },
-                {
-                    "id": "version-2-id",
-                    "version": 2,
-                    "deployments": [
-                        {
-                            "id": "deployment-2-id",
-                            "engine": "AWSHealthOmics (us-east)",
-                            "external_id": "arn:aws:omics:us-east-1:123:workflow/456/version/v2",
-                            "created_at": "2026-01-02T10:00:00"
-                        }
-                    ]
-                }
-            ]
+            "id": "version-2-id",
+            "workflow_id": "test-workflow-id",
+            "version": 2,
+            "external_engine_workflow_id": (
+                "arn:aws:omics:us-east-1:123:workflow/456/version/v2"
+            ),
         }
 
         # Mock httpx.AsyncClient context manager
+        requested_urls = []
         with patch(HTTPX_CLIENT_PATCH) as mock_client_class:
             mock_client = MagicMock()
             mock_client.__aenter__.return_value = mock_client
             mock_client.__aexit__.return_value = None
 
             # Make the get method async by creating an async mock
-            async def mock_get(*args, **kwargs):
+            async def mock_get(url, **kwargs):
+                requested_urls.append(url)
                 return mock_response
             mock_client.get = mock_get
             mock_client_class.return_value = mock_client
 
             # Test the method
             engine_id, resolved_version = await service._get_engine_id_from_ngs360(
-                "test-workflow-id"
+                "version-2-id"
             )
 
         # Verify results
         assert engine_id == "arn:aws:omics:us-east-1:123:workflow/456/version/v2"
         assert resolved_version == "test-workflow-id:2"
-
-    @patch('src.wes_service.services.workflow_submission_service.get_settings')
-    async def test_get_engine_id_from_ngs360_specific_version(self, mock_get_settings):
-        """Test getting engine ID from specific version."""
-        # Mock settings
-        mock_settings = MagicMock()
-        mock_settings.ngs360_api_url = "https://test-ngs360.example.com"
-        mock_get_settings.return_value = mock_settings
-
-        with patch.dict('os.environ', {}):
-            service = LambdaWorkflowSubmissionService()
-
-        # Mock httpx response with new structure
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "aliases": [],
-            "versions": [
-                {
-                    "id": "version-1-id",
-                    "version": 1,
-                    "deployments": [
-                        {
-                            "id": "deployment-1-id",
-                            "engine": "AWSHealthOmics (us-east)",
-                            "external_id": "arn:aws:omics:us-east-1:123:workflow/456/version/v1",
-                            "created_at": "2026-01-01T10:00:00"
-                        }
-                    ]
-                },
-                {
-                    "id": "version-2-id",
-                    "version": 2,
-                    "deployments": [
-                        {
-                            "id": "deployment-2-id",
-                            "engine": "AWSHealthOmics (us-east)",
-                            "external_id": "arn:aws:omics:us-east-1:123:workflow/456/version/v2",
-                            "created_at": "2026-01-02T10:00:00"
-                        }
-                    ]
-                }
-            ]
-        }
-
-        # Mock httpx.AsyncClient context manager
-        with patch(HTTPX_CLIENT_PATCH) as mock_client_class:
-            mock_client = MagicMock()
-            mock_client.__aenter__.return_value = mock_client
-            mock_client.__aexit__.return_value = None
-
-            # Make the get method async by creating an async mock
-            async def mock_get(*args, **kwargs):
-                return mock_response
-            mock_client.get = mock_get
-            mock_client_class.return_value = mock_client
-
-            # Test the method with specific version
-            engine_id, resolved_version = await service._get_engine_id_from_ngs360(
-                "test-workflow-id:1"
-            )
-
-        # Verify results - should return engine_id from version 1
-        assert engine_id == "arn:aws:omics:us-east-1:123:workflow/456/version/v1"
-        assert resolved_version == "test-workflow-id:1"
-
-    @patch('src.wes_service.services.workflow_submission_service.get_settings')
-    async def test_get_engine_id_from_ngs360_with_alias(self, mock_get_settings):
-        """Test getting engine ID using alias."""
-        # Mock settings
-        mock_settings = MagicMock()
-        mock_settings.ngs360_api_url = "https://test-ngs360.example.com"
-        mock_get_settings.return_value = mock_settings
-
-        with patch.dict('os.environ', {}):
-            service = LambdaWorkflowSubmissionService()
-
-        # Mock httpx response with alias
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "aliases": [
-                {
-                    "alias": "production",
-                    "version": 2
-                }
-            ],
-            "versions": [
-                {
-                    "id": "version-1-id",
-                    "version": 1,
-                    "deployments": [
-                        {
-                            "id": "deployment-1-id",
-                            "engine": "AWSHealthOmics (us-east)",
-                            "external_id": "arn:aws:omics:us-east-1:123:workflow/456/version/v1",
-                            "created_at": "2026-01-01T10:00:00"
-                        }
-                    ]
-                },
-                {
-                    "id": "version-2-id",
-                    "version": 2,
-                    "deployments": [
-                        {
-                            "id": "deployment-2-id",
-                            "engine": "AWSHealthOmics (us-east)",
-                            "external_id": "arn:aws:omics:us-east-1:123:workflow/456/version/v2",
-                            "created_at": "2026-01-02T10:00:00"
-                        }
-                    ]
-                }
-            ]
-        }
-
-        # Mock httpx.AsyncClient context manager
-        with patch(HTTPX_CLIENT_PATCH) as mock_client_class:
-            mock_client = MagicMock()
-            mock_client.__aenter__.return_value = mock_client
-            mock_client.__aexit__.return_value = None
-
-            # Make the get method async by creating an async mock
-            async def mock_get(*args, **kwargs):
-                return mock_response
-            mock_client.get = mock_get
-            mock_client_class.return_value = mock_client
-
-            # Test the method with alias
-            engine_id, resolved_version = await service._get_engine_id_from_ngs360(
-                "test-workflow-id:production"
-            )
-
-        # Verify results - should return engine_id from version 2 (aliased as production)
-        assert engine_id == "arn:aws:omics:us-east-1:123:workflow/456/version/v2"
-        assert resolved_version == "test-workflow-id:2"
+        # The version is looked up by its own id — NGS360 does the resolving
+        assert requested_urls == [
+            "https://test-ngs360.example.com/api/v1/workflows/versions/version-2-id"
+        ]
 
     @patch('src.wes_service.services.workflow_submission_service.get_settings')
     async def test_get_engine_id_from_ngs360_api_error(self, mock_get_settings):
@@ -271,8 +125,10 @@ class TestWorkflowSubmissionService:
                 await service._get_engine_id_from_ngs360("nonexistent-workflow")
 
     @patch('src.wes_service.services.workflow_submission_service.get_settings')
-    async def test_get_engine_id_from_ngs360_no_versions(self, mock_get_settings):
-        """Test handling when no versions exist."""
+    async def test_get_engine_id_from_ngs360_not_registered_on_engine(
+        self, mock_get_settings
+    ):
+        """A version NGS360 never registered on an engine cannot be run."""
         # Mock settings
         mock_settings = MagicMock()
         mock_settings.ngs360_api_url = "https://test-ngs360.example.com"
@@ -281,12 +137,14 @@ class TestWorkflowSubmissionService:
         with patch.dict('os.environ', {}):
             service = LambdaWorkflowSubmissionService()
 
-        # Mock httpx response with no versions
+        # Mock httpx response with a version that has no engine id
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
-            "aliases": [],
-            "versions": []
+            "id": "version-1-id",
+            "workflow_id": "test-workflow-id",
+            "version": 1,
+            "external_engine_workflow_id": None,
         }
 
         # Mock httpx.AsyncClient context manager
@@ -302,56 +160,10 @@ class TestWorkflowSubmissionService:
             mock_client_class.return_value = mock_client
 
             # Test error handling
-            with pytest.raises(RuntimeError, match="No versions found for workflow"):
-                await service._get_engine_id_from_ngs360("test-workflow-id")
-
-    @patch('src.wes_service.services.workflow_submission_service.get_settings')
-    async def test_get_engine_id_from_ngs360_no_deployments(self, mock_get_settings):
-        """Test handling when version has no AWSHealthOmics deployments."""
-        # Mock settings
-        mock_settings = MagicMock()
-        mock_settings.ngs360_api_url = "https://test-ngs360.example.com"
-        mock_get_settings.return_value = mock_settings
-
-        with patch.dict('os.environ', {}):
-            service = LambdaWorkflowSubmissionService()
-
-        # Mock httpx response with version but no omics deployments
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "aliases": [],
-            "versions": [
-                {
-                    "id": "version-1-id",
-                    "version": 1,
-                    "deployments": [
-                        {
-                            "id": "deployment-other-id",
-                            "engine": "OtherEngine",
-                            "external_id": "other-123",
-                            "created_at": "2026-01-01T10:00:00"
-                        }
-                    ]
-                }
-            ]
-        }
-
-        # Mock httpx.AsyncClient context manager
-        with patch(HTTPX_CLIENT_PATCH) as mock_client_class:
-            mock_client = MagicMock()
-            mock_client.__aenter__.return_value = mock_client
-            mock_client.__aexit__.return_value = None
-
-            # Make the get method async by creating an async mock
-            async def mock_get(*args, **kwargs):
-                return mock_response
-            mock_client.get = mock_get
-            mock_client_class.return_value = mock_client
-
-            # Test error handling
-            with pytest.raises(RuntimeError, match="has no deployments in AWSHealthOmics"):
-                await service._get_engine_id_from_ngs360("test-workflow-id")
+            with pytest.raises(
+                RuntimeError, match="no external_engine_workflow_id"
+            ):
+                await service._get_engine_id_from_ngs360("version-1-id")
 
     @patch('src.wes_service.services.workflow_submission_service.get_settings')
     @patch('src.wes_service.services.workflow_submission_service.boto3.client')
@@ -368,21 +180,10 @@ class TestWorkflowSubmissionService:
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
-            "aliases": [],
-            "versions": [
-                {
-                    "id": "version-1-id",
-                    "version": 1,
-                    "deployments": [
-                        {
-                            "id": "deployment-submit-id",
-                            "engine": "AWSHealthOmics (us-east)",
-                            "external_id": "arn:aws:omics:us-east-1:123:workflow/456",
-                            "created_at": "2026-01-01T10:00:00"
-                        }
-                    ]
-                }
-            ]
+            "id": "version-1-id",
+            "workflow_id": "test-workflow-id",
+            "version": 1,
+            "external_engine_workflow_id": "arn:aws:omics:us-east-1:123:workflow/456",
         }
 
         # Mock Lambda client
@@ -778,16 +579,10 @@ class TestWorkflowSubmissionService:
         workflow_response = MagicMock()
         workflow_response.status_code = 200
         workflow_response.json.return_value = {
-            "aliases": [],
-            "versions": [{
-                "id": "v1", "version": 1,
-                "deployments": [{
-                    "id": "d1",
-                    "engine": "AWSHealthOmics (us-east)",
-                    "external_id": "arn:...",
-                    "created_at": "2026-01-01T00:00:00",
-                }],
-            }],
+            "id": "v1",
+            "workflow_id": "wf-1",
+            "version": 1,
+            "external_engine_workflow_id": "arn:...",
         }
 
         # Case 1: token present → Authorization header forwarded
