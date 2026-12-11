@@ -6,7 +6,6 @@ import logging
 import os
 import httpx
 from abc import ABC, abstractmethod
-from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import attributes
@@ -106,7 +105,7 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
         """
         # Get engine_id from NGS360 API using the workflow_url as the workflow ID
         try:
-            workflow_engine_id = await self._get_engine_id_from_ngs360(
+            workflow_engine_id, resolved_version = await self._get_engine_id_from_ngs360(
                 run_request.workflow_url, auth_token=auth_token
             )
         except RuntimeError as e:
@@ -121,6 +120,13 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
             attributes.flag_modified(run_request, "system_logs")
             await db.commit()
             return
+
+        # Record which workflow and version the submitted version UUID stands
+        # for, so the run says what ran without a lookup against NGS360.
+        if resolved_version:
+            run_request.resolved_workflow_version = resolved_version
+            attributes.flag_modified(run_request, "resolved_workflow_version")
+            await db.commit()
 
         # Resolve any ngs360://<file-id> values in workflow_params to their s3:// URIs
         try:
@@ -212,7 +218,7 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
 
     async def _get_engine_id_from_ngs360(
         self, workflow_url: str, auth_token: str | None = None
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str | None]:
         """
         Query NGS360 API to get the engine_id for a given workflow URL.
 
@@ -221,20 +227,57 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
             auth_token: Caller's bearer token, forwarded on the NGS360 lookup.
 
         Returns:
-            engine_id: the workflow id on the requested engine.
+            (engine_id, resolved_version) — the workflow id on the requested
+            engine, and the human-readable "{workflow_id}:{version}" the
+            version UUID stands for, or None if NGS360 omitted either field.
 
         Raises:
             RuntimeError: If API call fails or workflow_engine_id not found
         """
-        workflow_engine_id = await self._fetch_workflow_from_api(
+        workflow_data = await self._fetch_workflow_from_api(
             workflow_url, auth_token=auth_token
         )
 
+        workflow_engine_id = workflow_data.get("external_engine_workflow_id")
+        if not workflow_engine_id:
+            raise RuntimeError(
+                f"NGS360 workflow version {workflow_url} has no "
+                f"external_engine_workflow_id: it is not registered on an "
+                f"execution engine"
+            )
+
+        resolved_version = self._format_resolved_version(workflow_data)
+
         logger.info(
             f"Successfully retrieved workflow_engine_id "
-            f"'{workflow_engine_id}' for workflow {workflow_url}"
+            f"'{workflow_engine_id}' (resolved version '{resolved_version}') "
+            f"for workflow {workflow_url}"
         )
-        return workflow_engine_id
+        return workflow_engine_id, resolved_version
+
+    @staticmethod
+    def _format_resolved_version(workflow_data: dict) -> str | None:
+        """
+        Build the readable "{workflow_id}:{version}" record of which workflow
+        version ran, from an NGS360 workflow version payload.
+
+        The submitted workflow_url is an opaque version UUID, so without this
+        neither `GET /runs/{id}` nor the stored run says which workflow, or
+        which version of it, the run used.
+
+        Returns None when NGS360 omits either field: this is provenance, and
+        a missing label must not fail a run that is otherwise submittable.
+        """
+        workflow_id = workflow_data.get("workflow_id")
+        version = workflow_data.get("version")
+        if not workflow_id or version is None:
+            logger.warning(
+                f"NGS360 workflow version payload is missing workflow_id or "
+                f"version; cannot record resolved_workflow_version "
+                f"(workflow_id={workflow_id!r}, version={version!r})"
+            )
+            return None
+        return f"{workflow_id}:{version}"
 
     async def _resolve_file_ids_in_params(self, params, auth_token: str | None = None):
         """
@@ -326,7 +369,9 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
             auth_token: Caller's bearer token, forwarded on the NGS360 request.
 
         Returns:
-            Workflow data dictionary from the API
+            The workflow version payload (NGS360 `WorkflowVersionPublic`),
+            which carries `external_engine_workflow_id`, `workflow_id` and
+            `version`.
 
         Raises:
             RuntimeError: If API call fails
@@ -341,9 +386,4 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
             raise RuntimeError(
                 f"NGS360 API returned status {response.status_code}: {response.text}"
             )
-        workflow_engine_id = response.json().get("external_engine_workflow_id", None)
-        if not workflow_engine_id:
-            raise RuntimeError( 
-                f"NGS360 API did not return external_engine_workflow_id in response {response.json()}"
-            )
-        return workflow_engine_id
+        return response.json()
