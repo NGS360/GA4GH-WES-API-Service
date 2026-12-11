@@ -6,7 +6,6 @@ import logging
 import os
 import httpx
 from abc import ABC, abstractmethod
-from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import attributes
@@ -122,11 +121,12 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
             await db.commit()
             return
 
-        # Record the resolved workflow version so we know exactly which
-        # version was used, even if the alias or "latest" later changes.
-        run_request.resolved_workflow_version = resolved_version
-        attributes.flag_modified(run_request, "resolved_workflow_version")
-        await db.commit()
+        # Record which workflow and version the submitted version UUID stands
+        # for, so the run says what ran without a lookup against NGS360.
+        if resolved_version:
+            run_request.resolved_workflow_version = resolved_version
+            attributes.flag_modified(run_request, "resolved_workflow_version")
+            await db.commit()
 
         # Resolve any ngs360://<file-id> values in workflow_params to their s3:// URIs
         try:
@@ -218,28 +218,35 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
 
     async def _get_engine_id_from_ngs360(
         self, workflow_url: str, auth_token: str | None = None
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str | None]:
         """
         Query NGS360 API to get the engine_id for a given workflow URL.
 
         Args:
-            workflow_url: The workflow URL in format NGS360WORKFLOWID[:ALIAS_OR_VERSION]
+            workflow_url: The workflow URL(NGS360 workflow version UUID)
             auth_token: Caller's bearer token, forwarded on the NGS360 lookup.
 
         Returns:
             (engine_id, resolved_version) — the workflow id on the requested
-            engine and the resolved NGS360 workflow version as a string.
+            engine, and the human-readable "{workflow_id}:{version}" the
+            version UUID stands for, or None if NGS360 omitted either field.
 
         Raises:
             RuntimeError: If API call fails or workflow_engine_id not found
         """
-        workflow_id, suffix = self._parse_workflow_url(workflow_url)
         workflow_data = await self._fetch_workflow_from_api(
-            workflow_id, auth_token=auth_token
+            workflow_url, auth_token=auth_token
         )
-        selected_version = self._select_version(workflow_data, suffix, workflow_id)
-        workflow_engine_id = self._select_deployment(selected_version, suffix, workflow_id)
-        resolved_version = f"{workflow_id}:{selected_version['version']}"
+
+        workflow_engine_id = workflow_data.get("external_engine_workflow_id")
+        if not workflow_engine_id:
+            raise RuntimeError(
+                f"NGS360 workflow version {workflow_url} has no "
+                f"external_engine_workflow_id: it is not registered on an "
+                f"execution engine"
+            )
+
+        resolved_version = self._format_resolved_version(workflow_data)
 
         logger.info(
             f"Successfully retrieved workflow_engine_id "
@@ -247,6 +254,30 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
             f"for workflow {workflow_url}"
         )
         return workflow_engine_id, resolved_version
+
+    @staticmethod
+    def _format_resolved_version(workflow_data: dict) -> str | None:
+        """
+        Build the readable "{workflow_id}:{version}" record of which workflow
+        version ran, from an NGS360 workflow version payload.
+
+        The submitted workflow_url is an opaque version UUID, so without this
+        neither `GET /runs/{id}` nor the stored run says which workflow, or
+        which version of it, the run used.
+
+        Returns None when NGS360 omits either field: this is provenance, and
+        a missing label must not fail a run that is otherwise submittable.
+        """
+        workflow_id = workflow_data.get("workflow_id")
+        version = workflow_data.get("version")
+        if not workflow_id or version is None:
+            logger.warning(
+                f"NGS360 workflow version payload is missing workflow_id or "
+                f"version; cannot record resolved_workflow_version "
+                f"(workflow_id={workflow_id!r}, version={version!r})"
+            )
+            return None
+        return f"{workflow_id}:{version}"
 
     async def _resolve_file_ids_in_params(self, params, auth_token: str | None = None):
         """
@@ -327,47 +358,26 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
         logger.info(f"Resolved ngs360://{file_id} -> {uri}")
         return uri
 
-    def _parse_workflow_url(self, workflow_url: str) -> tuple[str, str | None]:
-        """
-        Parse workflow URL into ID and optional suffix (alias/version).
-
-        Args:
-            workflow_url: The workflow URL in format NGS360WORKFLOWID[:ALIAS_OR_VERSION]
-
-        Returns:
-            Tuple of (workflow_id, suffix) where suffix may be None
-
-        Raises:
-            RuntimeError: If URL format is invalid
-        """
-        if ':' not in workflow_url:
-            return workflow_url, None
-
-        parts = workflow_url.split(':')
-        if len(parts) > 2:
-            raise RuntimeError(
-                "Workflow URL format error - expect NGS360WORKFLOWID[:ALIAS_OR_VERSION]"
-            )
-        return parts[0], parts[1]
-
     async def _fetch_workflow_from_api(
-        self, workflow_id: str, auth_token: str | None = None
+        self, workflow_version_id: str, auth_token: str | None = None
     ) -> dict:
         """
         Fetch workflow data from NGS360 API.
 
         Args:
-            workflow_id: The NGS360 workflow ID
+            workflow_version_id: The NGS360 workflow version ID
             auth_token: Caller's bearer token, forwarded on the NGS360 request.
 
         Returns:
-            Workflow data dictionary from the API
+            The workflow version payload (NGS360 `WorkflowVersionPublic`),
+            which carries `external_engine_workflow_id`, `workflow_id` and
+            `version`.
 
         Raises:
             RuntimeError: If API call fails
         """
-        api_url = f"{self.ngs360_api_url}/api/v1/workflows/{workflow_id}"
-        logger.info(f"Querying NGS360 API for workflow {workflow_id}: {api_url}")
+        api_url = f"{self.ngs360_api_url}/api/v1/workflows/versions/{workflow_version_id}"
+        logger.info(f"Querying NGS360 API for workflow {workflow_version_id}: {api_url}")
 
         async with httpx.AsyncClient() as client:
             response = await client.get(api_url, headers=self._ngs360_headers(auth_token))
@@ -377,138 +387,3 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
                 f"NGS360 API returned status {response.status_code}: {response.text}"
             )
         return response.json()
-
-    def _find_version_by_alias(
-        self,
-        aliases: list[dict],
-        versions: list[dict],
-        alias_name: str,
-    ) -> dict | None:
-        """
-        Find version matching the given alias.
-
-        Args:
-            aliases: List of alias entries from workflow data
-            versions: List of version entries from workflow data
-            alias_name: The alias name to search for
-
-        Returns:
-            Matching version dict, or None if not found
-        """
-        if not aliases:
-            return None
-        for alias_entry in aliases:
-            if alias_entry["alias"] == alias_name:
-                alias_version = alias_entry["version"]
-                matching = [v for v in versions if v["version"] == alias_version]
-                return matching[0] if matching else None
-        return None
-
-    def _find_version_by_number(
-        self,
-        versions: list[dict],
-        version_str: str,
-    ) -> dict | None:
-        """
-        Find version by direct version number string.
-
-        Args:
-            versions: List of version entries from workflow data
-            version_str: Version number as a string
-
-        Returns:
-            Matching version dict, or None if not found
-        """
-        for version_entry in versions:
-            if str(version_entry["version"]) == version_str:
-                return version_entry
-        return None
-
-    def _select_version(
-        self,
-        workflow_data: dict,
-        suffix: str | None,
-        workflow_id: str,
-    ) -> dict:
-        """
-        Select the appropriate workflow version based on suffix or return latest.
-
-        Args:
-            workflow_data: Full workflow data from the API
-            suffix: Optional alias or version suffix
-            workflow_id: The workflow ID (for error messages)
-
-        Returns:
-            Selected version dictionary
-
-        Raises:
-            RuntimeError: If no versions exist or specified version not found
-        """
-        versions = workflow_data.get("versions", [])
-        if not versions:
-            raise RuntimeError(
-                f"No versions found for workflow {workflow_id} in NGS360 API response"
-            )
-
-        if not suffix:
-            return max(versions, key=lambda v: v["version"])
-
-        # Try alias first, then direct version number
-        aliases = workflow_data.get("aliases", [])
-        selected = self._find_version_by_alias(aliases, versions, suffix)
-
-        if not selected:
-            selected = self._find_version_by_number(versions, suffix)
-
-        if not selected:
-            raise RuntimeError(
-                f"Specified Alias/Version {suffix} is not found for workflow {workflow_id}."
-            )
-
-        return selected
-
-    def _select_deployment(
-        self,
-        version: dict,
-        suffix: str | None,
-        workflow_id: str,
-    ) -> str:
-        """
-        Select the most recent AWSHealthOmics deployment and return its engine_id.
-
-        Args:
-            version: The selected version dictionary
-            suffix: The alias/version suffix (for error messages)
-            workflow_id: The workflow ID (for error messages)
-
-        Returns:
-            The engine_id string from the selected deployment
-
-        Raises:
-            RuntimeError: If no deployments found or engine_id is empty
-        """
-        deployments = version.get("deployments", [])
-        omics_deployments = [
-            d for d in deployments
-            if d["engine"] == "AWSHealthOmics (us-east)"
-        ]
-
-        if not omics_deployments:
-            raise RuntimeError(
-                f"Specified Alias/Version {suffix} has no deployments "
-                f"in AWSHealthOmics (us-east)."
-            )
-
-        latest = max(
-            omics_deployments,
-            key=lambda d: datetime.fromisoformat(d["created_at"]),
-        )
-
-        engine_id = latest["external_id"]
-        if not engine_id:
-            raise RuntimeError(
-                f"engine_id not found for workflow {workflow_id} deployment "
-                f"{latest['id']} in NGS360 API response"
-            )
-
-        return engine_id
