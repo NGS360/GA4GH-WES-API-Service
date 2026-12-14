@@ -4,7 +4,9 @@ import boto3
 import json
 import logging
 import os
+import re
 import httpx
+from botocore.exceptions import BotoCoreError, ClientError
 from abc import ABC, abstractmethod
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +18,7 @@ from src.wes_service.db.models import WorkflowRun, WorkflowState
 logger = logging.getLogger(__name__)
 
 NGS360_FILE_URI_SCHEME = "ngs360://"
+INLINE_PARAMETERS_MAX_BYTES = 256000 * 0.9
 
 
 class WorkflowSubmissionService(ABC):
@@ -66,6 +69,7 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
         # Initialize Lambda client for workflow submission using environment variables
         lambda_region = os.environ.get('LAMBDA_REGION', 'us-east-1')
         self.lambda_client = boto3.client('lambda', region_name=lambda_region)
+        self.s3_client = boto3.client('s3', region_name=lambda_region)
 
         # Get Lambda function name from environment variable
         self.lambda_function_name = os.environ.get('LAMBDA_FUNCTION_NAME')
@@ -162,7 +166,6 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
                 if run_request.workflow_params else None
             ),
             'workflow_type': run_request.workflow_type,
-            'parameters': resolved_params,
             'workflow_engine_parameters': run_request.workflow_engine_parameters or {},
             'tags': {
                 **outgoing_tags,
@@ -173,6 +176,28 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
                 ),
             }
         }
+
+        # Send parameters inline when small, or stage them in S3 and send a
+        # parametersUri when not. Exactly one of the two keys is set, never
+        # both; do not add a default here.
+        parameters_bytes = json.dumps(resolved_params, separators=(',', ':')).encode('utf-8')
+        parameters_size = len(parameters_bytes)
+        if parameters_size > INLINE_PARAMETERS_MAX_BYTES:
+            try:
+                lambda_payload['parametersUri'] = await self._write_parameters_file(
+                    parameters_bytes, outgoing_tags['Project'], run_request.id
+                )
+            except RuntimeError as e:
+                error_msg = f"Failed to write workflow_params into json file: {str(e)}"
+                logger.error(error_msg)
+                run_request.state = WorkflowState.SYSTEM_ERROR
+                run_request.system_logs = (run_request.system_logs or []) + [error_msg]
+                attributes.flag_modified(run_request, "state")
+                attributes.flag_modified(run_request, "system_logs")
+                await db.commit()
+                return
+        else:
+            lambda_payload['parameters'] = resolved_params
 
         logger.info(
             f"Lambda payload for run {run_request.id}: "
@@ -308,6 +333,51 @@ class LambdaWorkflowSubmissionService(WorkflowSubmissionService):
             return value
 
         return await resolve(params)
+
+    async def _write_parameters_file(
+        self, params_bytes: bytes, project_id: str, wes_run_id: str
+    ) -> str:
+        """
+        Stage run parameters as a JSON object in S3 and return its s3:// URI.
+
+        Used when the parameters are too large to send inline: HealthOmics
+        caps inline `parameters` at 256,000 bytes. Above the threshold the
+        parameters travel as a `parametersUri` that Omics reads directly,
+        so neither limit applies.
+        """
+        bucket = get_settings().s3_bucket_name
+        if not bucket:
+            raise RuntimeError(
+                "Cannot stage run parameters: S3_BUCKET_NAME is not configured"
+            )
+
+        safe_project_id = re.sub(r'[^A-Za-z0-9._-]', '_', str(project_id))[:128]
+        safe_wes_run_id = re.sub(r'[^A-Za-z0-9._-]', '_', str(wes_run_id))[:128]
+        key = f"Project/{safe_project_id}/run-parameters/{safe_wes_run_id}.json"
+
+        put_kwargs = {
+            'Bucket': bucket,
+            'Key': key,
+            'Body': params_bytes,
+            'ContentType': 'application/json',
+            'ServerSideEncryption': 'AES256',
+        }
+        try:
+            self.s3_client.put_object(**put_kwargs)
+        except (ClientError, BotoCoreError) as exc:
+            # boto3 raises ClientError/BotoCoreError, not RuntimeError. Without
+            # this the caller's handler never fires and the failure escapes to
+            # the route's catch-all, which returns 200 and leaves the run
+            # stranded in QUEUED.
+            raise RuntimeError(
+                f"Failed to stage run parameters to s3://{bucket}/{key}: {exc}"
+            ) from exc
+
+        logger.info(
+            f"Staged {len(params_bytes)} bytes of run parameters for "
+            f"{wes_run_id} to s3://{bucket}/{key}"
+        )
+        return f"s3://{bucket}/{key}"
 
     async def _get_s3_uri_from_ngs360(
         self, file_id: str, auth_token: str | None = None
