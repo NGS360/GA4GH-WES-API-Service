@@ -36,7 +36,12 @@ class TestWorkflowSubmissionService:
 
         # Verify initialization
         assert service.ngs360_api_url == "https://test-ngs360.example.com"
-        mock_boto3_client.assert_called_once_with('lambda', region_name='us-west-2')
+        # Two clients: lambda for submission, s3 for staging large run
+        # parameters. Both pinned to the same region as the run -- Omics
+        # rejects a parametersUri from another region.
+        mock_boto3_client.assert_any_call('lambda', region_name='us-west-2')
+        mock_boto3_client.assert_any_call('s3', region_name='us-west-2')
+        assert mock_boto3_client.call_count == 2
 
     @patch('src.wes_service.services.workflow_submission_service.get_settings')
     async def test_get_engine_id_from_ngs360(self, mock_get_settings):
